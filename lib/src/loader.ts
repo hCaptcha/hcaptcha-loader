@@ -7,10 +7,9 @@ import type { ILoaderParams, LoaderContext, SentryHub } from './types';
 
 interface LoadOperation {
   sentry: SentryHub;
-  sentryEnabled: boolean;
   startedAt: number;
   failureStage: 'loader_setup' | 'script_setup' | 'script_error';
-  scriptOrigin: string;
+  scriptOrigin: LoaderContext['script_origin'];
   reasonType: string;
 }
 
@@ -73,7 +72,9 @@ export function hCaptchaApi(params: ILoaderParams = { cleanup: false }, operatio
                 const url = frame.document.createElement('a');
                 url.href = src;
                 if (url.protocol === 'https:' || url.protocol === 'http:') {
-                  operation.scriptOrigin = `${url.protocol}//${url.host}`.slice(0, 200);
+                  const origin = `${url.protocol}//${url.host}`;
+                  operation.scriptOrigin = origin === 'https://js.hcaptcha.com' || origin === 'https://hcaptcha.com'
+                    ? origin : 'custom';
                 }
               } catch {
                 // Diagnostics must not prevent the failed load from settling.
@@ -120,8 +121,8 @@ export async function loadScript(
   const message = retries < maxRetries ? 'Retry loading hCaptcha Api' : 'Exceeded maximum retries';
   const context = {
     attempt: retries + 1,
-    max_retries: maxRetries,
-    retry_delay_ms: retryDelay,
+    max_retries: typeof maxRetries === 'number' && isFinite(maxRetries) ? maxRetries : undefined,
+    retry_delay_ms: typeof retryDelay === 'number' && isFinite(retryDelay) ? retryDelay : undefined,
   };
 
   try {
@@ -175,7 +176,6 @@ export async function hCaptchaLoader(params: ILoaderParams = {}) {
   const sentry = initSentry(params.sentry);
   const operation: LoadOperation = {
     sentry,
-    sentryEnabled: params.sentry !== false,
     startedAt: Date.now(),
     failureStage: 'loader_setup',
     scriptOrigin: 'unknown',
@@ -191,10 +191,6 @@ export async function hCaptchaLoader(params: ILoaderParams = {}) {
 
   const script = hCaptchaScripts.find(({ scope }) => scope === frame.window);
   if (script) {
-    if (!script.operation.sentryEnabled && operation.sentryEnabled) {
-      script.operation.sentry = sentry;
-      script.operation.sentryEnabled = true;
-    }
     sentry.addBreadcrumb({ category: SENTRY_TAG, message: 'hCaptcha already loaded' });
     return script.promise;
   }

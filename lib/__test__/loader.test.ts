@@ -184,9 +184,16 @@ describe('hCaptchaLoader', () => {
       jest.resetAllMocks();
     });
 
-    it('adds bounded origin, stage, and retry context to the terminal report', async () => {
+    it.each([
+      ['https://private-user:private-pass@cdn.example.com/private-path/api.js?secret=private-query#private-fragment', 'custom'],
+      ['https://private-user:private-pass@js.hcaptcha.com:443/1/api.js?secret=private-query#private-fragment', 'https://js.hcaptcha.com'],
+      ['https://hcaptcha.com/1/api.js', 'https://hcaptcha.com'],
+      ['https://js.hcaptcha.com.attacker.example.test/1/api.js', 'custom'],
+      ['https://private-tenant.internal.example.test/1/api.js', 'custom'],
+      ['http://127.0.0.1:8770/1/api.js', 'custom'],
+    ])('adds bounded origin, stage, and retry context: %s', async (source, origin) => {
       mockFetchScript.mockImplementation((_params, onError) => {
-        onError?.('https://private-user:private-pass@cdn.example.com/private-path/api.js?secret=private-query#private-fragment');
+        onError?.(source);
         return Promise.reject(new Event('error'));
       });
 
@@ -197,7 +204,7 @@ describe('hCaptchaLoader', () => {
       const context = (Sentry.scope.setContext as jest.Mock).mock.calls.find(([name]) => name === 'loader')?.[1];
       expect(context).toEqual({
         loader_version: process.env.VERSION || 'unknown',
-        script_origin: 'https://cdn.example.com',
+        script_origin: origin,
         failure_stage: 'script_error',
         reason_type: 'object',
         outcome: 'failed',
@@ -228,7 +235,7 @@ describe('hCaptchaLoader', () => {
       expect(Sentry.captureException).toHaveBeenCalledTimes(2);
     });
 
-    it.each([[false, true, 1], [true, false, 1], [false, false, 0]])('respects Sentry settings for shared callers: %j, %j', async (first, second, reports) => {
+    it.each([[false, true, 0], [true, false, 1], [false, false, 0]])('respects Sentry settings for shared callers: %j, %j', async (first, second, reports) => {
       mockFetchScript.mockRejectedValue(new Event('error'));
 
       await Promise.allSettled([
@@ -238,6 +245,21 @@ describe('hCaptchaLoader', () => {
 
       expect(mockFetchScript).toHaveBeenCalledTimes(3);
       expect(Sentry.captureException).toHaveBeenCalledTimes(reports as number);
+    });
+
+    it.each([
+      { maxRetries: '0', retryDelay: 0 },
+      { maxRetries: 1, retryDelay: 'CANARY_DELAY_EMAIL' },
+      { maxRetries: 1, retryDelay: { toJSON: () => 'CANARY_DELAY_TOKEN' } },
+      { maxRetries: 1, retryDelay: NaN },
+    ])('omits nonnumeric or nonfinite retry metadata: %j', async params => {
+      mockFetchScript.mockRejectedValue(new Event('error'));
+      await expect(hCaptchaLoader(params as any)).rejects.toThrow(SCRIPT_ERROR);
+      const context = (Sentry.scope.setContext as jest.Mock).mock.calls.find(([name]) => name === 'loader')?.[1] as any;
+      for (const field of ['max_retries', 'retry_delay_ms']) {
+        expect(context[field] === undefined || (typeof context[field] === 'number' && isFinite(context[field]))).toBe(true);
+      }
+      expect(JSON.stringify(context)).not.toContain('CANARY_');
     });
 
     it('uses the first concurrent caller retry settings', async () => {
