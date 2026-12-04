@@ -27,9 +27,20 @@ export interface ILoaderParams extends IScriptParams {
     retryDelay?: number;
 }
 
+export interface LoaderContext {
+    outcome: 'failed' | 'retrying';
+    attempt: number;
+    max_retries?: number;
+    retry_delay_ms?: number;
+    elapsed_ms: number;
+    failure_stage: 'loader_setup' | 'script_setup' | 'script_error';
+    script_origin: 'https://js.hcaptcha.com' | 'https://hcaptcha.com' | 'custom' | 'unknown';
+    reason_type: string;
+}
+
 export interface SentryHub {
     addBreadcrumb: (breadcrumb: object) => void;
-    captureException: (error: any) => void;
+    captureException: (error: any, context?: LoaderContext) => void;
     captureRequest: (context: RequestContext) => void;
 }
 
