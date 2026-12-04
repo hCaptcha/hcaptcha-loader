@@ -53,10 +53,12 @@ describe('Sentry', () => {
 
     const testWrapperCall = () => {
       wrapper.addBreadcrumb({ category: 'test' });
-      wrapper.captureException('test error');
+      wrapper.captureException('test error', { outcome: 'failed' } as any);
     };
 
     expect(testWrapperCall).not.toThrow();
+    expect(Sentry.captureException).not.toHaveBeenCalled();
+    expect(Sentry.scope.setContext).not.toHaveBeenCalled();
   });
 
 });

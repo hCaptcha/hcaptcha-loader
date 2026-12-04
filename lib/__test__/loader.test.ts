@@ -1,5 +1,6 @@
 import { afterEach, afterAll, beforeAll, describe, it, jest, expect } from '@jest/globals';
 import { waitFor } from '@testing-library/dom';
+import { Sentry } from '@hcaptcha/sentry';
 
 import { fetchScript } from '../src/script';
 import { hCaptchaLoader, hCaptchaScripts } from '../src/loader';
@@ -81,7 +82,8 @@ describe('hCaptchaLoader', () => {
       mockFetchScript.mockRejectedValueOnce(SCRIPT_ERROR);
       mockFetchScript.mockResolvedValueOnce(SCRIPT_COMPLETE);
 
-      const promise = hCaptchaLoader({ sentry: false, retryDelay: 0 });
+      const promise = hCaptchaLoader({ retryDelay: 0 });
+      const joined = [hCaptchaLoader({ retryDelay: 0 }), hCaptchaLoader({ retryDelay: 0 })];
 
       await waitFor(() => {
         expect(mockFetchScript).toHaveBeenCalledTimes(2);
@@ -90,6 +92,12 @@ describe('hCaptchaLoader', () => {
         window[HCAPTCHA_LOAD_FN_NAME]();
         expect(promise).resolves.toEqual((window as any).hcaptcha);
       });
+      await expect(Promise.all([promise, ...joined])).resolves.toEqual(Array(3).fill((window as any).hcaptcha));
+      expect(Sentry.captureException).not.toHaveBeenCalled();
+      expect(Sentry.scope.addBreadcrumb).toHaveBeenCalledWith(expect.objectContaining({
+        message: 'hCaptcha load recovered',
+        data: expect.objectContaining({ outcome: 'recovered', attempt: 2 }),
+      }));
     });
 
     it('should try loading 2 times and succeed on final try', async () => {
@@ -166,6 +174,135 @@ describe('hCaptchaLoader', () => {
       }
     });
 
+  });
+
+
+  describe('failure reporting', () => {
+    afterEach(() => {
+      cleanupScripts();
+      jest.restoreAllMocks();
+      jest.resetAllMocks();
+    });
+
+    it('adds bounded origin, stage, and retry context to the terminal report', async () => {
+      mockFetchScript.mockImplementation((_params, onError) => {
+        onError?.('https://private-user:private-pass@cdn.example.com/private-path/api.js?secret=private-query#private-fragment');
+        return Promise.reject(new Event('error'));
+      });
+
+      await expect(hCaptchaLoader({ maxRetries: 1, retryDelay: 0 })).rejects.toThrow(SCRIPT_ERROR);
+
+      expect(mockFetchScript).toHaveBeenCalledTimes(2);
+      expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+      const context = (Sentry.scope.setContext as jest.Mock).mock.calls.find(([name]) => name === 'loader')?.[1];
+      expect(context).toEqual({
+        loader_version: process.env.VERSION || 'unknown',
+        script_origin: 'https://cdn.example.com',
+        failure_stage: 'script_error',
+        reason_type: 'object',
+        outcome: 'failed',
+        attempt: 2,
+        max_retries: 1,
+        retry_delay_ms: 0,
+        elapsed_ms: expect.any(Number),
+      });
+      expect(JSON.stringify(context)).not.toContain('private-');
+    });
+
+    it('reports a shared terminal script failure once and allows a fresh operation', async () => {
+      mockFetchScript.mockRejectedValue(new Event('error'));
+
+      const results = await Promise.allSettled([
+        hCaptchaLoader({ retryDelay: 0 }),
+        hCaptchaLoader({ retryDelay: 0 }),
+        hCaptchaLoader({ retryDelay: 0 }),
+      ]);
+
+      expect(results.map(result => result.status)).toEqual(['rejected', 'rejected', 'rejected']);
+      expect(mockFetchScript).toHaveBeenCalledTimes(3);
+      expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+      expect(hCaptchaScripts).toHaveLength(0);
+
+      await expect(hCaptchaLoader({ retryDelay: 0 })).rejects.toThrow(SCRIPT_ERROR);
+      expect(mockFetchScript).toHaveBeenCalledTimes(6);
+      expect(Sentry.captureException).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([[false, true, 1], [true, false, 1], [false, false, 0]])('respects Sentry settings for shared callers: %j, %j', async (first, second, reports) => {
+      mockFetchScript.mockRejectedValue(new Event('error'));
+
+      await Promise.allSettled([
+        hCaptchaLoader({ sentry: first as boolean, retryDelay: 0 }),
+        hCaptchaLoader({ sentry: second as boolean, retryDelay: 0 }),
+      ]);
+
+      expect(mockFetchScript).toHaveBeenCalledTimes(3);
+      expect(Sentry.captureException).toHaveBeenCalledTimes(reports as number);
+    });
+
+    it('uses the first concurrent caller retry settings', async () => {
+      mockFetchScript.mockRejectedValue(new Event('error'));
+      const results = await Promise.allSettled([
+        hCaptchaLoader({ maxRetries: 0 }),
+        hCaptchaLoader({ maxRetries: 5, retryDelay: 0 }),
+      ]);
+      expect(results.map(result => result.status)).toEqual(['rejected', 'rejected']);
+      expect(mockFetchScript).toHaveBeenCalledTimes(1);
+      expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    });
+
+    it('settles when reading diagnostic origin is inaccessible', async () => {
+      const createElement = document.createElement.bind(document);
+      jest.spyOn(document, 'createElement').mockImplementation((tag: string) => {
+        if (tag === 'a') throw new Error('diagnostic origin unavailable');
+        return createElement(tag);
+      });
+      mockFetchScript.mockImplementation((_params, onError) => {
+        onError?.('https://cdn.example.com/1/api.js');
+        return Promise.reject(new Event('error'));
+      });
+      await expect(hCaptchaLoader({ maxRetries: 0 })).rejects.toThrow(SCRIPT_ERROR);
+      expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+      expect(Sentry.scope.setContext).toHaveBeenCalledWith('loader', expect.objectContaining({
+        script_origin: 'unknown',
+        failure_stage: 'script_error',
+      }));
+    });
+
+    it('reports setup failure only after exhausting retries', async () => {
+      const scriptLocation = document.createElement('div');
+      Object.defineProperty(scriptLocation, 'ownerDocument', {
+        get: () => { throw new Error('private-setup-error'); },
+      });
+
+      await expect(hCaptchaLoader({ scriptLocation, retryDelay: 0 })).rejects.toThrow(SCRIPT_ERROR);
+
+      expect(mockFetchScript).not.toHaveBeenCalled();
+      expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+      expect(Sentry.scope.setContext).toHaveBeenCalledWith('loader', expect.objectContaining({
+        failure_stage: 'loader_setup',
+        reason_type: 'object',
+        script_origin: 'unknown',
+        outcome: 'failed',
+        attempt: 3,
+      }));
+    });
+
+    it('reports independent frame failures separately', async () => {
+      mockFetchScript.mockRejectedValue(new Event('error'));
+      const iframe = document.createElement('iframe');
+      document.body.appendChild(iframe);
+      try {
+        await Promise.allSettled([
+          hCaptchaLoader({ maxRetries: 0 }),
+          hCaptchaLoader({ scriptLocation: iframe.contentDocument.head, maxRetries: 0 }),
+        ]);
+        expect(mockFetchScript).toHaveBeenCalledTimes(2);
+        expect(Sentry.captureException).toHaveBeenCalledTimes(2);
+      } finally {
+        iframe.remove();
+      }
+    });
   });
 
 });

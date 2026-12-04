@@ -38,6 +38,8 @@ hcaptcha.render({
 const { response } = await hcaptcha.execute({ async: true });
 ```
 
+Concurrent calls for the same window share the load and its retries. The first call supplies the script and retry settings.
+
 ## Props
 | Name              | Values/Type | Required | Default                            | Description                                                                                                                                               |
 |-------------------|-------------|----------|------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------|
