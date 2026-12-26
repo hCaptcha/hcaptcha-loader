@@ -2,7 +2,7 @@
 This folder contains all of the source code for @hcaptcha/loader, along with testing.
 
 Installation
-> pnpm add @loader/lib
+> pnpm add @hcaptcha/loader
 
 
 #### Scripts
