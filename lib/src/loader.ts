@@ -3,17 +3,28 @@ import { HCAPTCHA_LOAD_FN_NAME, MAX_RETRIES, RETRY_DELAY, SCRIPT_ERROR, SENTRY_T
 import { initSentry } from './sentry';
 import { fetchScript } from './script';
 
-import type { ILoaderParams, SentryHub } from './types';
+import type { ILoaderParams, LoaderContext, SentryHub } from './types';
 
-// Prevent loading API script multiple times
+interface LoadOperation {
+  sentry: SentryHub;
+  startedAt: number;
+  failureStage: 'loader_setup' | 'script_setup' | 'script_error';
+  scriptOrigin: LoaderContext['script_origin'];
+  reasonType: string;
+}
+
+// Share the full load operation, including retries, within each window.
 export const hCaptchaScripts = [];
 
 // Generate hCaptcha API script
-export function hCaptchaApi(params: ILoaderParams = { cleanup: false }, sentry: SentryHub): Promise<any> {
+export function hCaptchaApi(params: ILoaderParams = { cleanup: false }, operation: LoadOperation): Promise<any> {
+
+  operation.failureStage = 'loader_setup';
+  operation.scriptOrigin = 'unknown';
 
   try {
 
-    sentry.addBreadcrumb({
+    operation.sentry.addBreadcrumb({
       category: SENTRY_TAG,
       message: 'hCaptcha loader params',
       data: params,
@@ -21,17 +32,7 @@ export function hCaptchaApi(params: ILoaderParams = { cleanup: false }, sentry: 
 
     const element = getMountElement(params.scriptLocation);
     const frame: any = getFrame(element);
-    const script = hCaptchaScripts.find(({ scope }) => scope === frame.window);
-
-    if (script) {
-      sentry.addBreadcrumb({
-        category: SENTRY_TAG,
-        message: 'hCaptcha already loaded',
-      });
-
-      // API was already requested
-      return script.promise;
-    }
+    operation.failureStage = 'script_setup';
 
     const promise = new Promise(
       // eslint-disable-next-line no-async-promise-executor
@@ -40,7 +41,7 @@ export function hCaptchaApi(params: ILoaderParams = { cleanup: false }, sentry: 
 
           // Create global onload callback for the hCaptcha library to call
           frame.window[HCAPTCHA_LOAD_FN_NAME] = () => {
-            sentry.addBreadcrumb({
+            operation.sentry.addBreadcrumb({
               category: SENTRY_TAG,
               message: 'hCaptcha script called onload function',
             });
@@ -66,67 +67,99 @@ export function hCaptchaApi(params: ILoaderParams = { cleanup: false }, sentry: 
           await fetchScript(
             { query, ...params },
             (src) => {
-              sentry.captureRequest({
+              operation.failureStage = 'script_error';
+              try {
+                const url = frame.document.createElement('a');
+                url.href = src;
+                if (url.protocol === 'https:' || url.protocol === 'http:') {
+                  const origin = `${url.protocol}//${url.host}`;
+                  operation.scriptOrigin = origin === 'https://js.hcaptcha.com' || origin === 'https://hcaptcha.com'
+                    ? origin : 'custom';
+                }
+              } catch {
+                // Diagnostics must not prevent the failed load from settling.
+              }
+              operation.sentry.captureRequest({
                 url: src,
                 method: 'GET',
               });
             });
 
-          sentry.addBreadcrumb({
+          operation.sentry.addBreadcrumb({
             category: SENTRY_TAG,
             message: 'hCaptcha loaded',
-            data: script
           });
 
         } catch(error) {
-          sentry.addBreadcrumb({
+          operation.sentry.addBreadcrumb({
             category: SENTRY_TAG,
             message: 'hCaptcha failed to load',
           });
 
 
-          const scriptIndex = hCaptchaScripts.findIndex(script => script.scope === frame.window);
-
-          if (scriptIndex !== -1) {
-            hCaptchaScripts.splice(scriptIndex, 1);
-          }
+          operation.reasonType = error === null ? 'null' : typeof error;
 
           reject(new Error(SCRIPT_ERROR));
         }
       }
     );
 
-    hCaptchaScripts.push({ promise, scope: frame.window });
     return promise;
   } catch (error) {
-    sentry.captureException(error);
+    operation.reasonType = error === null ? 'null' : typeof error;
     return Promise.reject(new Error(SCRIPT_ERROR));
   }
 }
 
 export async function loadScript(
   params: ILoaderParams,
-  sentry: SentryHub,
+  operation: LoadOperation,
   retries = 0
 ): Promise<any> {
   const maxRetries = params.maxRetries ?? MAX_RETRIES;
   const retryDelay = params.retryDelay ?? RETRY_DELAY;
   const message = retries < maxRetries ? 'Retry loading hCaptcha Api' : 'Exceeded maximum retries';
+  const context = {
+    attempt: retries + 1,
+    max_retries: typeof maxRetries === 'number' && isFinite(maxRetries) ? maxRetries : undefined,
+    retry_delay_ms: typeof retryDelay === 'number' && isFinite(retryDelay) ? retryDelay : undefined,
+  };
 
   try {
-    return await hCaptchaApi(params, sentry);
+    const result = await hCaptchaApi(params, operation);
+    if (retries > 0) {
+      operation.sentry.addBreadcrumb({
+        category: SENTRY_TAG,
+        message: 'hCaptcha load recovered',
+        data: {
+          ...context,
+          outcome: 'recovered',
+          elapsed_ms: Math.max(0, Date.now() - operation.startedAt),
+        },
+      });
+    }
+    return result;
   } catch (error) {
+    const failure: LoaderContext = {
+      ...context,
+      outcome: retries >= maxRetries ? 'failed' : 'retrying',
+      elapsed_ms: Math.max(0, Date.now() - operation.startedAt),
+      failure_stage: operation.failureStage,
+      script_origin: operation.scriptOrigin,
+      reason_type: operation.reasonType,
+    };
 
-    sentry.addBreadcrumb({
+    operation.sentry.addBreadcrumb({
       category: SENTRY_TAG,
       message,
+      data: failure,
     });
 
     if (retries >= maxRetries) {
-      sentry.captureException(error);
+      operation.sentry.captureException(error, failure);
       return Promise.reject(error);
     } else {
-      sentry.addBreadcrumb({
+      operation.sentry.addBreadcrumb({
         category: SENTRY_TAG,
         message: `Waiting ${retryDelay}ms before retry attempt ${retries + 1}`,
       });
@@ -134,13 +167,44 @@ export async function loadScript(
       await delay(retryDelay);
       retries += 1;
 
-      return loadScript(params, sentry, retries);
+      return loadScript(params, operation, retries);
     }
   }
 }
 
 export async function hCaptchaLoader(params: ILoaderParams = {}) {
   const sentry = initSentry(params.sentry);
+  const operation: LoadOperation = {
+    sentry,
+    startedAt: Date.now(),
+    failureStage: 'loader_setup',
+    scriptOrigin: 'unknown',
+    reasonType: 'unknown',
+  };
+  let frame;
+  try {
+    frame = getFrame(getMountElement(params.scriptLocation));
+  } catch {
+    // Keep setup failures within the same retry and final reporting path.
+    return loadScript(params, operation);
+  }
 
-  return await loadScript(params, sentry);
+  const script = hCaptchaScripts.find(({ scope }) => scope === frame.window);
+  if (script) {
+    sentry.addBreadcrumb({ category: SENTRY_TAG, message: 'hCaptcha already loaded' });
+    return script.promise;
+  }
+
+  const promise = loadScript(params, operation);
+  const entry = { promise, scope: frame.window, operation };
+  hCaptchaScripts.push(entry);
+  try {
+    return await promise;
+  } catch (error) {
+    const index = hCaptchaScripts.indexOf(entry);
+    if (index !== -1) {
+      hCaptchaScripts.splice(index, 1);
+    }
+    throw error;
+  }
 }

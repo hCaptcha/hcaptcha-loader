@@ -1,6 +1,6 @@
 import { Scope, Sentry } from '@hcaptcha/sentry';
 
-import { RequestContext, SentryHub } from './types';
+import { LoaderContext, RequestContext, SentryHub } from './types';
 import { setContext } from './utils';
 
 const SENTRY_DSN = process.env.SENTRY_DSN_TOKEN;
@@ -38,9 +38,12 @@ function getSentry(scope: Scope | null = null): SentryHub {
       }
       scope.setRequest(request);
     },
-    captureException: (error: string | any | Error) => {
+    captureException: (error: string | any | Error, context?: LoaderContext) => {
       if (!scope) {
         return;
+      }
+      if (context) {
+        scope.setContext('loader', { ...context, loader_version: VERSION || 'unknown' });
       }
       Sentry.captureException(error, scope);
     }

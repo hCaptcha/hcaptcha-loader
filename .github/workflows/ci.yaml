@@ -15,7 +15,7 @@ jobs:
 
   setup:
     name: Setup
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Check out branch
@@ -27,7 +27,7 @@ jobs:
 
   test_integration:
     name: Test Integration
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     needs: [Setup]
 
